@@ -1,0 +1,152 @@
+name: build-haptics-v330
+
+# 上游 3.x 自带前端触感（shared/lib/haptics.ts：关/轻/中/强 × tap/tick/medium/heavy），
+# 但 iOS 侧从来没有 window.__HG_HAPTIC__ 的实现，navigator.vibrate 在 WKWebView 也不存在
+# —— 所以「按键震动反馈」选什么都静音。这里补原生 Taptic 桥 + 单击暂停 + 切 tab 走 transition。
+
+on:
+  push:
+    paths:
+      - "trigger-v330.txt"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "upstream tag (empty = v3.3.0)"
+        required: false
+        default: ""
+      force:
+        description: "rebuild even if this ref was built before"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  SCRIPT_URL: "https://paste.rs/cQAuP"
+  SCRIPT_SHA: "694a5fc73578e6090005f0c94f4921619b4981e3f6e06fb4344828ae5c5b8a78"
+  APPLE_DEVELOPMENT_TEAM: "ABCDE12345"
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: resolve upstream ref
+        id: ref
+        run: |
+          REF="${{ github.event.inputs.upstream_ref }}"
+          if [ -z "$REF" ]; then REF="v3.3.0"; fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: checkout build repo
+        uses: actions/checkout@v5
+
+      - name: checkout upstream
+        uses: actions/checkout@v5
+        with:
+          repository: zxsos/HGhubX
+          ref: ${{ steps.ref.outputs.ref }}
+          path: up
+
+      - name: fetch apply script
+        shell: bash
+        run: |
+          for i in 1 2 3 4; do
+            if curl -fsSL "$SCRIPT_URL" -o apply-haptics.py; then break; fi
+            sleep 3
+          done
+          echo "$SCRIPT_SHA  apply-haptics.py" | shasum -a 256 -c -
+          wc -c apply-haptics.py
+
+      - name: apply haptics patch
+        shell: bash
+        run: |
+          python3 apply-haptics.py up
+          cd up
+          test -n "$(git status --porcelain)" || { echo "补丁没有产生任何改动，停止"; exit 1; }
+          git --no-pager diff --stat
+
+      - name: setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - name: setup node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: up/pnpm-lock.yaml
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: cache rust
+        uses: swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          workspaces: up/src-tauri
+
+      - name: install deps
+        working-directory: up
+        run: pnpm install --frozen-lockfile
+
+      - name: ios init
+        working-directory: up
+        run: pnpm tauri ios init --ci
+
+      - name: build ipa
+        working-directory: up
+        run: |
+          V="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          echo "building $V"
+          bash scripts/build-ios-unsigned.sh "$V"
+          ls -lh artifacts
+
+      - name: rename artifact
+        shell: bash
+        run: |
+          REF="${{ steps.ref.outputs.ref }}"
+          cd up
+          SRC="$(ls artifacts/*.ipa | head -1)"
+          OUT="artifacts/HGhubX_${REF}_haptics_v3_unsigned.ipa"
+          cp "$SRC" "$OUT"
+          shasum -a 256 "$OUT"
+
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HGhubX-haptics-v330-ipa
+          path: |
+            up/artifacts/*.ipa
+            up/ios-build-session.log
+          if-no-files-found: error
+
+      - name: publish release
+        shell: bash
+        run: |
+          REF="${{ steps.ref.outputs.ref }}"
+          TAG="haptics-v3-$REF"
+          FILE="up/artifacts/HGhubX_${REF}_haptics_v3_unsigned.ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" --clobber
+          else
+            gh release create "$TAG" "$FILE" --title "HGhubX $REF · 触感 v3" \
+              --notes "原生 Taptic 桥（__HG_HAPTIC__ → UIImpactFeedbackGenerator）+ 播放器单击暂停/继续 + 切 tab 走 startTransition。未签名，用 Sideloadly / AltStore / TrollStore 自签安装。"
+          fi
+
+      - name: record built ref
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          echo "${{ steps.ref.outputs.ref }}" > last-built-v330.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add last-built-v330.txt
+          git diff --cached --quiet || git commit -m "chore(build): record ${{ steps.ref.outputs.ref }}"
+          git push
